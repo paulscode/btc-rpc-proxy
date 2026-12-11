@@ -413,6 +413,19 @@ async fn fetch_block_from_peer(
                     })
                     .await??;
                 }
+                // Obsolete alert system. Peers still send the final
+                // "URGENT: Alert key compromised, upgrade required" alert.
+                // It is harmless and can be ignored.
+                NetworkMessage::Alert(_) => {}
+                // Other common non-error peer messages that may arrive while
+                // we are waiting for a block. Ignoring them avoids log spam.
+                NetworkMessage::Addr(_)
+                | NetworkMessage::Inv(_)
+                | NetworkMessage::SendHeaders
+                | NetworkMessage::SendCmpct(_)
+                | NetworkMessage::FeeFilter(_)
+                | NetworkMessage::WtxidRelay
+                | NetworkMessage::SendAddrV2 => {}
                 m => warn!(state.logger, "Invalid Message Received: {:?}", m),
             }
         }
