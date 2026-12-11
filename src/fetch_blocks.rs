@@ -60,23 +60,38 @@ fn version_message(magic: u32, services: ServiceFlags) -> RawNetworkMessage {
     }
 }
 
+/// The largest payload a peer may send in one message: Bitcoin Core's `MAX_PROTOCOL_MESSAGE_LENGTH`,
+/// excluding the frame header. Checked against the announced length before any of the payload is
+/// read or allocated.
 const MAX_FRAME_PAYLOAD: u32 = 4_000_000;
 
+/// One message from a peer: a block's payload, kept as the bytes the peer sent, or anything
+/// else, decoded.
 enum Frame {
     Block(Vec<u8>),
-    Other(RawNetworkMessage),
+    Other(NetworkMessage),
 }
 
-/// Leaves block payloads undecoded; rust-bitcoin assumes an 80-byte header.
+/// Read one message, checking its magic and announced length before reading or allocating the
+/// payload, then its checksum.
+///
+/// A `block` payload is returned undecoded, so the bytes that are checked are the bytes that are
+/// cached and served.
 fn read_frame(conn: &mut impl Read, expected_magic: u32) -> Result<Frame, Error> {
     let mut head = [0u8; 24];
     conn.read_exact(&mut head)?;
     let magic = u32::from_le_bytes(head[..4].try_into().unwrap());
-    ensure!(magic == expected_magic, "wrong network magic: {magic:08x}");
+    ensure!(
+        magic == expected_magic,
+        "wrong network magic: {:08x}",
+        magic
+    );
     let len = u32::from_le_bytes(head[16..20].try_into().unwrap());
     ensure!(
         len <= MAX_FRAME_PAYLOAD,
-        "peer frame exceeds the payload limit"
+        "peer announced a {}-byte message, over the {}-byte limit",
+        len,
+        MAX_FRAME_PAYLOAD
     );
     let payload = conn.take(u64::from(len));
     let command = CommandString::consensus_decode(&mut &head[4..16])?;
@@ -85,9 +100,8 @@ fn read_frame(conn: &mut impl Read, expected_magic: u32) -> Result<Frame, Error>
             CheckedData::consensus_decode_from_finite_reader(&mut (&head[16..]).chain(payload))?;
         Ok(Frame::Block(bytes))
     } else {
-        Ok(Frame::Other(RawNetworkMessage::consensus_decode(
-            &mut (&head[..]).chain(payload),
-        )?))
+        let message = RawNetworkMessage::consensus_decode(&mut (&head[..]).chain(payload))?;
+        Ok(Frame::Other(message.payload))
     }
 }
 
@@ -231,10 +245,10 @@ impl BitcoinPeerConnection {
                 }
                 version_message(network.magic, network.services).consensus_encode(&mut stream)?;
                 stream.flush()?;
-                let _ =
-                    bitcoin::network::message::RawNetworkMessage::consensus_decode(&mut stream)?; // version
-                let _ =
-                    bitcoin::network::message::RawNetworkMessage::consensus_decode(&mut stream)?; // verack
+                // Feature negotiation can precede verack.
+                for _ in 0..2 {
+                    read_frame(&mut stream, network.magic)?;
+                }
                 ver_ack(network.magic).consensus_encode(&mut stream)?;
                 stream.flush()?;
 
@@ -400,7 +414,7 @@ async fn fetch_block_from_peer(
                 }
                 Frame::Other(m) => m,
             };
-            match msg.payload {
+            match msg {
                 NetworkMessage::Ping(p) => {
                     conn = tokio::task::spawn_blocking(move || {
                         RawNetworkMessage {
@@ -480,9 +494,8 @@ async fn fetch_block_from_peers(
     b
 }
 
-/// The consensus-serialized block, from the local node if it still has it and
-/// from peers otherwise. Callers wanting `getblock` verbosity 0 use this
-/// directly and never pay to parse the block.
+/// The node's serialized block, or the exact validated payload from a peer. Callers wanting
+/// `getblock` verbosity 0 use this directly and never pay to parse the block.
 pub async fn fetch_block_raw(
     state: Arc<State>,
     hash: BlockHash,
@@ -672,7 +685,7 @@ mod tests {
         let Frame::Other(msg) = read_frame(&mut reader, magic).unwrap() else {
             panic!("expected a decoded ping");
         };
-        assert!(matches!(msg.payload, NetworkMessage::Ping(42)));
+        assert!(matches!(msg, NetworkMessage::Ping(42)));
         let Frame::Block(payload) = read_frame(&mut reader, magic).unwrap() else {
             panic!("expected a raw block frame");
         };
@@ -886,5 +899,82 @@ mod tests {
         assert!(mutated.check_merkle_root());
         assert!(AnyBlock::from(mutated.clone()).check_witnesses(SegwitStatus::LegacyUnknown));
         assert!(!AnyBlock::from(mutated).has_unique_txids());
+    }
+
+    use bitcoin::consensus::Encodable;
+    use bitcoin::network::message::RawNetworkMessage;
+
+    const MAGIC: u32 = 0xd9b4bef9;
+
+    /// A `block` message as a peer would send it: header, checksum, payload.
+    fn block_frame(payload: &[u8]) -> Vec<u8> {
+        let mut frame = serialize(&MAGIC);
+        CommandString::try_from_static("block")
+            .unwrap()
+            .consensus_encode(&mut frame)
+            .unwrap();
+        CheckedData(payload.to_vec())
+            .consensus_encode(&mut frame)
+            .unwrap();
+        frame
+    }
+
+    #[test]
+    fn a_block_frame_returns_the_peers_exact_bytes() {
+        let payload = serialize(&block(true, true));
+        match read_frame(&mut &block_frame(&payload)[..], MAGIC).unwrap() {
+            Frame::Block(bytes) => assert_eq!(bytes, payload),
+            Frame::Other(m) => panic!("expected a block, got {:?}", m),
+        }
+    }
+
+    #[test]
+    fn a_block_frame_with_a_bad_checksum_is_refused() {
+        let payload = serialize(&block(true, true));
+        let mut frame = block_frame(&payload);
+        frame[20] ^= 0xff;
+        assert!(read_frame(&mut &frame[..], MAGIC).is_err());
+    }
+
+    #[test]
+    fn an_oversized_announcement_is_refused_before_reading() {
+        let mut frame = block_frame(&[0u8; 8]);
+        frame[16..20].copy_from_slice(&4_000_001u32.to_le_bytes());
+        // Only the 24-byte header is there: the length is refused without reading on.
+        let err = read_frame(&mut &frame[..24], MAGIC).err().unwrap();
+        assert!(err.to_string().contains("over the"), "{}", err);
+    }
+
+    #[test]
+    fn a_frame_for_another_network_is_refused() {
+        let payload = serialize(&block(true, true));
+        assert!(read_frame(&mut &block_frame(&payload)[..], 0x0709110b).is_err());
+    }
+
+    #[test]
+    fn a_control_message_leaves_the_next_frame_unread() {
+        let mut frames = serialize(&RawNetworkMessage {
+            magic: MAGIC,
+            payload: NetworkMessage::Ping(42),
+        });
+        let next_frame = block_frame(&serialize(&block(true, true)));
+        frames.extend_from_slice(&next_frame);
+        let mut input = &frames[..];
+        assert!(matches!(
+            read_frame(&mut input, MAGIC).unwrap(),
+            Frame::Other(NetworkMessage::Ping(42))
+        ));
+        assert_eq!(input, next_frame.as_slice());
+    }
+
+    #[test]
+    fn a_block_must_use_its_whole_payload() {
+        let mut block = block(false, false);
+        block.header.merkle_root = block.compute_merkle_root().unwrap();
+        let hash = block.block_hash();
+        let mut payload = serialize(&block);
+        assert!(AnyBlock::parse(&payload, hash).is_ok());
+        payload.push(0);
+        assert!(AnyBlock::parse(&payload, hash).is_err());
     }
 }
